@@ -26,3 +26,6 @@ migrate_working_dir/
 
 .github/
 tool/
+
+/example/pubspec.lock
+/example/build/

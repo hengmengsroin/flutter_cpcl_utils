@@ -11,3 +11,5 @@ export 'src/options.dart';
 export 'src/preview.dart';
 export 'src/rendered_text_options.dart';
 export 'src/text_style.dart';
+export 'src/printer_profile.dart';
+export 'src/virtual_printer.dart';
