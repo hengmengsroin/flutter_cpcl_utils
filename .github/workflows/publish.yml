@@ -6,7 +6,7 @@ on:
       # Matches the pub.dev tag pattern v{{version}}, including build metadata.
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
-      - "v[0-9]+.[0-9]+.[0-9]+[+]*"
+      - 'v[0-9]+.[0-9]+.[0-9]+\+*'
 
 concurrency:
   group: publish-${{ github.ref }}
