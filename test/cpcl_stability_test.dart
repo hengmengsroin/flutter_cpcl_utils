@@ -139,8 +139,9 @@ void main() {
         ],
       );
       final bytes = await g.buildAsync();
-      final header = RegExp(r'CG (\d+) (\d+) (\d+) (\d+) ')
-          .firstMatch(latin1.decode(bytes))!;
+      final header = RegExp(
+        r'CG (\d+) (\d+) (\d+) (\d+) ',
+      ).firstMatch(latin1.decode(bytes))!;
       final widthBytes = int.parse(header.group(1)!);
       final height = int.parse(header.group(2)!);
       final png = img.decodePng(
