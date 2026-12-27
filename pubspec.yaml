@@ -1,6 +1,6 @@
 name: flutter_cpcl_utils
 description: Generate CPCL label commands, preview labels in Flutter, and export preview PNG or PDF files.
-version: 0.2.7
+version: 0.3.0
 homepage: https://github.com/hengmengsroin/flutter_cpcl_utils
 repository: https://github.com/hengmengsroin/flutter_cpcl_utils
 issue_tracker: https://github.com/hengmengsroin/flutter_cpcl_utils/issues
@@ -23,6 +23,7 @@ dependencies:
   image: ^4.5.4
   pdf: ^3.11.3
   qr: ^3.0.2
+  portakal_core: ^1.4.0
 
 dev_dependencies:
   flutter_test:

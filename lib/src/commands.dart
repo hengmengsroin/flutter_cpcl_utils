@@ -61,14 +61,14 @@ void requireRange(int value, int min, int max, String name) {
 
 /// Throws an [ArgumentError] if [value] is not strictly positive.
 void requirePositive(num value, String name) {
-  if (value <= 0) {
+  if (!value.isFinite || value <= 0) {
     throw ArgumentError.value(value, name, 'Must be greater than 0');
   }
 }
 
 /// Throws an [ArgumentError] if [value] is negative.
 void requireNonNegative(num value, String name) {
-  if (value < 0) {
+  if (!value.isFinite || value < 0) {
     throw ArgumentError.value(value, name, 'Must be 0 or greater');
   }
 }

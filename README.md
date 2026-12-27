@@ -265,3 +265,54 @@ To publish by merging to `main`, add a fine-grained personal access token as the
 - This package focuses on common CPCL building blocks and leaves unsupported features to `rawCommand()` and `rawBytes()`.
 - Rendered text depends on a font capable of displaying the requested script or characters (e.g., `NotoSansKhmer` for Khmer).
 - The preview widget and export service are intended for development convenience, not printer-accurate certification.
+
+## Virtual Print Lab
+
+For a software-only check of the actual CPCL byte stream before sending to a
+printer, use the additive virtual printer API:
+
+```dart
+final profile = CpclPrinterProfile(
+  widthMm: 80, heightMm: 140, dpi: 203,
+  media: CpclMedia.gap, speed: 3, tone: 1,
+  bytesPerSecond: 5000, // measured/assumed transport throughput
+);
+final generator = CpclGenerator(
+  config: profile.configuration(),
+  commands: const [
+    CpclBarcode(x: 40, y: 60, data: 'ORDER42',
+      options: CpclBarcodeOptions(width: 2, height: 60)),
+    CpclQrCode(x: 40, y: 180, data: 'ORDER42',
+      options: CpclQrCodeOptions(unit: 4)),
+  ],
+);
+final job = await const CpclVirtualPrinter().fromGenerator(
+  generator, profile: profile,
+);
+// Read job.diagnostics; only export a preview when job.canPreview is true.
+if (job.canPreview) {
+  final png = await job.render();
+  final pdf = await job.render(format: CpclPreviewOutputFormat.pdf);
+  // job.bytes is the immutable captured command stream, not a re-generated job.
+}
+```
+
+Run the standalone web lab with:
+
+```sh
+cd example
+flutter pub get
+flutter run -d chrome
+```
+
+It offers five synthetic label templates, 203/300 DPI and custom measured dot
+pitch, media selection, raw hex import, preflight and exact binary / PNG / PDF
+downloads. No connection or physical print command is sent automatically.
+The default pitches are 8 dots/mm and 12 dots/mm for nominal 203 and 300 DPI;
+set measured `dotsPerMm` for calibrated hardware. CPCL CG/EG standard polarity
+is black = 1, not a device-inversion toggle. Link-OS media setup is explicitly
+separate from job generation: confirmed compatible printers can use
+`profile.linkOsMediaSetup()`; consult firmware documentation before sending it.
+
+See [virtual print scope](doc/virtual-print-lab.md) for supported raw commands,
+limitations and hardware acceptance guidance.

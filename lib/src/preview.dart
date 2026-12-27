@@ -9,10 +9,12 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:qr/qr.dart';
 
+import 'commands.dart';
 import 'declarative_commands.dart';
 import 'enums.dart';
 import 'generator.dart';
 import 'options.dart';
+import 'raster.dart';
 import 'text_style.dart';
 
 /// Output formats supported by [CpclPreviewService].
@@ -145,6 +147,7 @@ class _CpclPreviewState extends State<CpclPreview> {
   }
 
   Future<Uint8List> _createPreviewFuture() {
+    if (widget.generator.config == null) return Future.value(Uint8List(0));
     return CpclPreviewService.renderPngFromGenerator(
       widget.generator,
       backgroundColor: widget.backgroundColor,
@@ -239,7 +242,13 @@ class _CpclPreviewState extends State<CpclPreview> {
                         squareSize: widget.checkerSize,
                       )
                     : null,
-                child: SizedBox.expand(
+                child: SizedBox(
+                  width: hasBoundedWidth
+                      ? constraints.maxWidth
+                      : destinationSize.width + widget.framePadding.horizontal,
+                  height: hasBoundedHeight
+                      ? constraints.maxHeight
+                      : destinationSize.height + widget.framePadding.vertical,
                   child: Padding(
                     padding: widget.framePadding,
                     child: Center(child: previewContent),
@@ -338,8 +347,250 @@ class _CheckerboardPainter extends CustomPainter {
   }
 }
 
+/// Structured software-layout issue. The diagnostic is not hardware evidence.
+class CpclLayoutDiagnostic {
+  const CpclLayoutDiagnostic(this.code, this.message, {this.commandIndex});
+  final String code;
+  final String message;
+  final int? commandIndex;
+}
+
 /// Utility that renders generator commands to image or PDF bytes.
 class CpclPreviewService {
+  /// Preflight the same typed layout used by the software renderer.
+  /// Native fonts remain approximate. Quiet zones are conservative (4 QR
+  /// modules / 10 narrow barcode units) and existing content is checked.
+  static List<CpclLayoutDiagnostic> inspectLayout(CpclGenerator generator) {
+    final config = _requireConfig(generator);
+    final issues = <CpclLayoutDiagnostic>[];
+    final fields = <({int index, Rect bounds, Rect? quiet})>[];
+    final canvas = Rect.fromLTWH(
+      0,
+      0,
+      config.printWidth.toDouble(),
+      config.labelLength.toDouble(),
+    );
+    final justify = _PreviewJustify(config);
+    for (var i = 0; i < generator.commands.length; i++) {
+      final cmd = generator.commands[i];
+      Rect? bounds;
+      Rect? quiet;
+      try {
+        switch (cmd) {
+          case CpclText():
+            final style = cmd.style;
+            final painter = TextPainter(
+              textDirection: TextDirection.ltr,
+              text: TextSpan(
+                text: sanitizeCpclText(cmd.text),
+                style: TextStyle(fontSize: _fontSizeFor(style), height: 1),
+              ),
+            )..layout();
+            final size = Size(
+              painter.width * style.xMultiplier,
+              painter.height * style.yMultiplier,
+            );
+            painter.dispose();
+            final rotated =
+                style.rotation == CpclRotation.angle90 ||
+                style.rotation == CpclRotation.angle270;
+            final w = rotated ? size.height : size.width;
+            final h = rotated ? size.width : size.height;
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), w),
+              cmd.y.toDouble(),
+              w,
+              h,
+            );
+            issues.add(
+              CpclLayoutDiagnostic(
+                'approximate_font',
+                'Resident font geometry is simulated.',
+                commandIndex: i,
+              ),
+            );
+          case CpclBitmap():
+            bounds = Rect.fromLTWH(
+              cmd.x.toDouble(),
+              cmd.y.toDouble(),
+              ((cmd.image.width + 7) ~/ 8 * 8).toDouble(),
+              cmd.image.height.toDouble(),
+            );
+          case CpclExpandedGraphics():
+            bounds = Rect.fromLTWH(
+              cmd.x.toDouble(),
+              cmd.y.toDouble(),
+              ((cmd.image.width + 7) ~/ 8 * 8).toDouble(),
+              cmd.image.height.toDouble(),
+            );
+          case CpclLine():
+            final t = cmd.thickness.toDouble();
+            bounds = Rect.fromLTRB(
+              math.min(cmd.x0, cmd.x1).toDouble(),
+              math.min(cmd.y0, cmd.y1).toDouble(),
+              math.max(cmd.x0, cmd.x1).toDouble() + (cmd.x0 == cmd.x1 ? t : 0),
+              math.max(cmd.y0, cmd.y1).toDouble() + (cmd.y0 == cmd.y1 ? t : 0),
+            );
+          case CpclBox():
+            // Inspect perimeter bands individually so the empty interior
+            // isn't incorrectly identified as an obstructed barcode margin.
+            final l = math.min(cmd.x0, cmd.x1).toDouble(),
+                r = math.max(cmd.x0, cmd.x1).toDouble();
+            final t = math.min(cmd.y0, cmd.y1).toDouble(),
+                b = math.max(cmd.y0, cmd.y1).toDouble();
+            final n = cmd.thickness.toDouble();
+            for (final band in [
+              Rect.fromLTRB(l, t, r, t + n),
+              Rect.fromLTRB(l, b - n, r, b),
+              Rect.fromLTRB(l, t, l + n, b),
+              Rect.fromLTRB(r - n, t, r, b),
+            ]) {
+              fields.add((
+                index: i,
+                bounds: band.shift(Offset(config.offset.toDouble(), 0)),
+                quiet: null,
+              ));
+            }
+            bounds = Rect.fromLTRB(l, t, r, b);
+          case CpclInverseLine():
+            bounds = Rect.fromLTWH(
+              cmd.x.toDouble(),
+              cmd.y.toDouble(),
+              cmd.width.toDouble(),
+              cmd.height.toDouble(),
+            );
+          case CpclBarcode():
+            final width = _barcodeRuns(
+              cmd.data,
+              cmd.options,
+            ).fold<double>(0, (total, run) => total + run.width);
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), width),
+              cmd.y.toDouble(),
+              width,
+              cmd.options.height.toDouble(),
+            );
+            quiet = Rect.fromLTRB(
+              bounds.left - 10 * cmd.options.width,
+              bounds.top,
+              bounds.right + 10 * cmd.options.width,
+              bounds.bottom,
+            );
+            if (width == 0 || cmd.options.height == 0) {
+              issues.add(
+                CpclLayoutDiagnostic(
+                  'invalid_symbol',
+                  'Zero-sized barcode.',
+                  commandIndex: i,
+                ),
+              );
+            }
+          case CpclVerticalBarcode():
+            final width = _barcodeRuns(
+              cmd.data,
+              cmd.options,
+            ).fold<double>(0, (total, run) => total + run.width);
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), cmd.options.height.toDouble()),
+              cmd.y.toDouble(),
+              cmd.options.height.toDouble(),
+              width,
+            );
+            quiet = Rect.fromLTRB(
+              bounds.left,
+              bounds.top - 10 * cmd.options.width,
+              bounds.right,
+              bounds.bottom + 10 * cmd.options.width,
+            );
+            if (width == 0 || cmd.options.height == 0) {
+              issues.add(
+                CpclLayoutDiagnostic(
+                  'invalid_symbol',
+                  'Zero-sized barcode.',
+                  commandIndex: i,
+                ),
+              );
+            }
+          case CpclQrCode():
+            final qr = QrImage(
+              QrCode.fromData(
+                data: sanitizeCpclText(cmd.data),
+                errorCorrectLevel: _qrCorrectionLevel(cmd.options.ecc),
+              ),
+            );
+            final width = (qr.moduleCount * cmd.options.unit).toDouble();
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), width),
+              cmd.y.toDouble(),
+              width,
+              width,
+            );
+            quiet = bounds.inflate(4 * cmd.options.unit.toDouble());
+          case CpclRawCommand():
+            justify.applyCommand(cmd.command);
+          case CpclRenderedText() || CpclRawBytes():
+            issues.add(
+              CpclLayoutDiagnostic(
+                'unsupported_layout',
+                'Preflight requires decoded bitmap bounds.',
+                commandIndex: i,
+              ),
+            );
+        }
+      } catch (_) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'invalid_symbol',
+            'Field cannot be rendered.',
+            commandIndex: i,
+          ),
+        );
+      }
+      if (bounds == null) continue;
+      final shift = Offset(config.offset.toDouble(), 0);
+      bounds = bounds.shift(shift);
+      quiet = quiet?.shift(shift);
+      bool outside(Rect r) =>
+          r.left < canvas.left ||
+          r.top < canvas.top ||
+          r.right > canvas.right ||
+          r.bottom > canvas.bottom;
+      if (outside(bounds)) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'clipping',
+            'Field extends outside label canvas.',
+            commandIndex: i,
+          ),
+        );
+      }
+      if (quiet != null && outside(quiet)) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'quiet_zone',
+            'Symbol margin extends outside label.',
+            commandIndex: i,
+          ),
+        );
+      }
+      if (cmd is! CpclBox) fields.add((index: i, bounds: bounds, quiet: quiet));
+    }
+    for (final field in fields.where((f) => f.quiet != null)) {
+      if (fields.any(
+        (f) => f.index != field.index && f.bounds.overlaps(field.quiet!),
+      )) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'quiet_zone',
+            'Another field overlaps the symbol or its required margin.',
+            commandIndex: field.index,
+          ),
+        );
+      }
+    }
+    return List.unmodifiable(issues);
+  }
+
   /// Renders a generator to PNG bytes.
   static Future<Uint8List> renderPngFromGenerator(
     CpclGenerator generator, {
@@ -352,12 +603,18 @@ class CpclPreviewService {
       pixelRatio: pixelRatio,
     );
 
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (byteData == null) {
-      throw StateError('Failed to encode preview image as PNG.');
+    try {
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null) {
+        throw StateError('Failed to encode preview image as PNG.');
+      }
+      return byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
+    } finally {
+      image.dispose();
     }
-
-    return byteData.buffer.asUint8List();
   }
 
   /// Renders a generator to either PNG or PDF bytes.
@@ -411,6 +668,11 @@ class CpclPreviewService {
     required double pixelRatio,
   }) async {
     final config = _requireConfig(generator);
+    requirePositive(config.printWidth, 'config.printWidth');
+    requirePositive(config.labelLength, 'config.labelLength');
+    requirePositive(config.resolvedHorizontalDpi, 'config.horizontalDpi');
+    requirePositive(config.resolvedVerticalDpi, 'config.verticalDpi');
+    requirePositive(pixelRatio, 'pixelRatio');
     final width = math.max(1, (config.printWidth * pixelRatio).round());
     final height = math.max(1, (config.labelLength * pixelRatio).round());
     final recorder = ui.PictureRecorder();
@@ -434,11 +696,20 @@ class CpclPreviewService {
     canvas.translate(config.offset.toDouble(), 0);
 
     final justify = _PreviewJustify(config);
-    for (final command in generator.commands) {
-      await _paintCommand(canvas, command, justify);
+    try {
+      for (final command in generator.commands) {
+        await _paintCommand(canvas, command, justify);
+      }
+    } catch (_) {
+      recorder.endRecording().dispose();
+      rethrow;
     }
-
-    return recorder.endRecording().toImage(width, height);
+    final picture = recorder.endRecording();
+    try {
+      return await picture.toImage(width, height);
+    } finally {
+      picture.dispose();
+    }
   }
 
   static CpclConfiguration _requireConfig(CpclGenerator generator) {
@@ -461,7 +732,7 @@ class CpclPreviewService {
         _paintText(canvas, command, justify);
         break;
       case CpclRenderedText():
-        _paintRenderedText(canvas, command);
+        await _paintRenderedText(canvas, command);
         break;
       case CpclLine():
         _paintLine(canvas, command);
@@ -512,7 +783,7 @@ class CpclPreviewService {
     final textPainter = TextPainter(
       textDirection: TextDirection.ltr,
       text: TextSpan(
-        text: command.text,
+        text: sanitizeCpclText(command.text),
         style: TextStyle(
           color: Colors.black,
           fontSize: _fontSizeFor(style),
@@ -540,21 +811,26 @@ class CpclPreviewService {
     canvas.scale(style.xMultiplier.toDouble(), style.yMultiplier.toDouble());
     textPainter.paint(canvas, Offset.zero);
     canvas.restore();
+    textPainter.dispose();
   }
 
-  static void _paintRenderedText(Canvas canvas, CpclRenderedText command) {
-    final options = command.options;
-    final textPainter = TextPainter(
-      textDirection: options.textDirection,
-      textAlign: options.textAlign,
-      text: TextSpan(text: command.text, style: options.style),
-    )..layout(maxWidth: options.maxWidth ?? double.infinity);
-
-    canvas.save();
-    canvas.translate(command.x.toDouble(), command.y.toDouble());
-    canvas.scale(options.pixelRatio, options.pixelRatio);
-    textPainter.paint(canvas, Offset(options.padding, options.padding));
-    canvas.restore();
+  static Future<void> _paintRenderedText(
+    Canvas canvas,
+    CpclRenderedText command,
+  ) async {
+    final rendered = await renderCpclText(
+      command.text,
+      options: command.options,
+    );
+    await _paintBitmap(
+      canvas,
+      CpclBitmap(
+        x: command.x,
+        y: command.y,
+        image: rendered,
+        threshold: command.options.threshold,
+      ),
+    );
   }
 
   static void _paintLine(Canvas canvas, CpclLine command) {
@@ -651,19 +927,14 @@ class CpclPreviewService {
     CpclBarcode command,
     _PreviewJustify justify,
   ) {
-    final barcode = _barcodeFor(command.options.type);
-    final width = _barcodeWidth(command.data, command.options);
-    final recipe = barcode.make(
-      command.data,
-      width: width,
-      height: command.options.height.toDouble(),
-      drawText: false,
-    );
-    _paintBarcodeRecipe(
+    final runs = _barcodeRuns(command.data, command.options);
+    final width = runs.fold<double>(0, (total, run) => total + run.width);
+    _paintBarcodeRuns(
       canvas,
-      recipe,
+      runs,
       x: justify.align(command.x.toDouble(), width),
       y: command.y.toDouble(),
+      height: command.options.height.toDouble(),
     );
   }
 
@@ -672,24 +943,80 @@ class CpclPreviewService {
     CpclVerticalBarcode command,
     _PreviewJustify justify,
   ) {
-    final barcode = _barcodeFor(command.options.type);
-    final width = _barcodeWidth(command.data, command.options);
+    final runs = _barcodeRuns(command.data, command.options);
+    final width = runs.fold<double>(0, (total, run) => total + run.width);
     final height = command.options.height.toDouble();
-    final recipe = barcode.make(
-      command.data,
-      width: width,
-      height: height,
-      drawText: false,
-    );
-
     canvas.save();
     canvas.translate(
       justify.align(command.x.toDouble(), height),
       command.y.toDouble() + width,
     );
     canvas.rotate(-math.pi / 2);
-    _paintBarcodeRecipe(canvas, recipe, x: 0, y: 0);
+    _paintBarcodeRuns(canvas, runs, x: 0, y: 0, height: height);
     canvas.restore();
+  }
+
+  /// The recipe's unit-width is arbitrary. Normalize its narrowest run to
+  /// the requested dot width, then apply the actual CPCL wide-bar ratio only
+  /// to the variable-ratio symbologies. Ratio codes 20..30 are NOT widths.
+  static List<({bool black, double width})> _barcodeRuns(
+    String data,
+    CpclBarcodeOptions options,
+  ) {
+    CpclBarcodeRatio.validateCode(options.ratio);
+    requireRange(options.width, 0, 65535, 'options.width');
+    requireRange(options.height, 0, 65535, 'options.height');
+    final sanitized = sanitizeCpclText(data);
+    if (sanitized.isEmpty) {
+      throw ArgumentError.value(data, 'data', 'Must not be empty');
+    }
+    if (options.width == 0 || options.height == 0) return [];
+    final recipe = _barcodeFor(options.type)
+        .make(sanitized, width: 1000, height: 1, drawText: false)
+        .whereType<bc.BarcodeBar>()
+        .where((bar) => bar.width > 0)
+        .toList();
+    if (recipe.isEmpty) return [];
+    final narrow = recipe.map((bar) => bar.width).reduce(math.min);
+    final variableRatio = switch (options.type) {
+      CpclBarcodeType.code39 ||
+      CpclBarcodeType.codabar ||
+      CpclBarcodeType.interleaved2of5 => true,
+      _ => false,
+    };
+    final ratio = options.ratio <= 4
+        ? 1.5 + options.ratio * 0.5
+        : options.ratio / 10;
+    return [
+      for (final bar in recipe)
+        (
+          black: bar.black,
+          width:
+              (variableRatio && (bar.width / narrow).round() > 1
+                  ? ratio
+                  : (bar.width / narrow).round()) *
+              options.width.toDouble(),
+        ),
+    ];
+  }
+
+  static void _paintBarcodeRuns(
+    Canvas canvas,
+    List<({bool black, double width})> runs, {
+    required double x,
+    required double y,
+    required double height,
+  }) {
+    final paint = Paint()
+      ..color = Colors.black
+      ..isAntiAlias = false;
+    var left = x;
+    for (final run in runs) {
+      if (run.black) {
+        canvas.drawRect(Rect.fromLTWH(left, y, run.width, height), paint);
+      }
+      left += run.width;
+    }
   }
 
   static void _paintQrCode(
@@ -698,7 +1025,7 @@ class CpclPreviewService {
     _PreviewJustify justify,
   ) {
     final qrCode = QrCode.fromData(
-      data: command.data,
+      data: sanitizeCpclText(command.data),
       errorCorrectLevel: _qrCorrectionLevel(command.options.ecc),
     );
     final qrImage = QrImage(qrCode);
@@ -728,44 +1055,33 @@ class CpclPreviewService {
   }
 
   static Future<void> _paintBitmap(Canvas canvas, CpclBitmap command) async {
-    final png = Uint8List.fromList(
-      img.encodePng(_thresholdForPreview(command.image, command.threshold)),
+    final raster = rasterizeCpclBitmap(
+      command.image,
+      threshold: command.threshold,
     );
+    final png = Uint8List.fromList(img.encodePng(raster.toImage()));
     final codec = await ui.instantiateImageCodec(png);
-    final frame = await codec.getNextFrame();
-    paintImage(
-      canvas: canvas,
-      rect: Rect.fromLTWH(
-        command.x.toDouble(),
-        command.y.toDouble(),
-        command.image.width.toDouble(),
-        command.image.height.toDouble(),
-      ),
-      image: frame.image,
-      fit: BoxFit.fill,
-      filterQuality: FilterQuality.none,
-    );
-  }
-
-  /// Matches printer output: composite onto white stock, then threshold.
-  ///
-  /// The preview used to paint the source image, so gray and color pixels
-  /// appeared on screen even when the CPCL bitmap would print them white.
-  static img.Image _thresholdForPreview(img.Image source, int threshold) {
-    final gray = img.grayscale(img.Image.from(source));
-    final mono = img.Image(width: gray.width, height: gray.height);
-    for (final pixel in gray) {
-      final alpha = pixel.aNormalized.toDouble().clamp(0.0, 1.0);
-      final composited = pixel.r * alpha + 255 * (1 - alpha);
-      mono.setPixel(
-        pixel.x,
-        pixel.y,
-        composited <= threshold
-            ? img.ColorRgb8(0, 0, 0)
-            : img.ColorRgb8(255, 255, 255),
-      );
+    try {
+      final frame = await codec.getNextFrame();
+      try {
+        paintImage(
+          canvas: canvas,
+          rect: Rect.fromLTWH(
+            command.x.toDouble(),
+            command.y.toDouble(),
+            raster.width.toDouble(),
+            raster.height.toDouble(),
+          ),
+          image: frame.image,
+          fit: BoxFit.fill,
+          filterQuality: FilterQuality.none,
+        );
+      } finally {
+        frame.image.dispose();
+      }
+    } finally {
+      codec.dispose();
     }
-    return mono;
   }
 
   static void _translateForRotation(
@@ -781,16 +1097,16 @@ class CpclPreviewService {
         canvas.translate(x, y);
         break;
       case CpclRotation.angle90:
-        canvas.translate(x + height, y);
-        canvas.rotate(math.pi / 2);
+        canvas.translate(x, y + width);
+        canvas.rotate(-math.pi / 2);
         break;
       case CpclRotation.angle180:
         canvas.translate(x + width, y + height);
         canvas.rotate(math.pi);
         break;
       case CpclRotation.angle270:
-        canvas.translate(x, y + width);
-        canvas.rotate(-math.pi / 2);
+        canvas.translate(x + height, y);
+        canvas.rotate(math.pi / 2);
         break;
     }
   }
@@ -817,13 +1133,6 @@ class CpclPreviewService {
     };
   }
 
-  static double _barcodeWidth(String data, CpclBarcodeOptions options) {
-    return math.max(
-      80,
-      (data.length * (options.width + options.ratio) * 6).toDouble(),
-    );
-  }
-
   static int _qrCorrectionLevel(CpclQrErrorCorrection correction) {
     return switch (correction) {
       CpclQrErrorCorrection.low => QrErrorCorrectLevel.L,
@@ -831,28 +1140,6 @@ class CpclPreviewService {
       CpclQrErrorCorrection.quartile => QrErrorCorrectLevel.Q,
       CpclQrErrorCorrection.high => QrErrorCorrectLevel.H,
     };
-  }
-
-  static void _paintBarcodeRecipe(
-    Canvas canvas,
-    Iterable<bc.BarcodeElement> recipe, {
-    required double x,
-    required double y,
-  }) {
-    final paint = Paint()..color = Colors.black;
-    for (final element in recipe) {
-      if (element case bc.BarcodeBar(black: true)) {
-        canvas.drawRect(
-          Rect.fromLTWH(
-            x + element.left,
-            y + element.top,
-            element.width,
-            element.height,
-          ),
-          paint,
-        );
-      }
-    }
   }
 }
 
