@@ -347,8 +347,250 @@ class _CheckerboardPainter extends CustomPainter {
   }
 }
 
+/// Structured software-layout issue. The diagnostic is not hardware evidence.
+class CpclLayoutDiagnostic {
+  const CpclLayoutDiagnostic(this.code, this.message, {this.commandIndex});
+  final String code;
+  final String message;
+  final int? commandIndex;
+}
+
 /// Utility that renders generator commands to image or PDF bytes.
 class CpclPreviewService {
+  /// Preflight the same typed layout used by the software renderer.
+  /// Native fonts remain approximate. Quiet zones are conservative (4 QR
+  /// modules / 10 narrow barcode units) and existing content is checked.
+  static List<CpclLayoutDiagnostic> inspectLayout(CpclGenerator generator) {
+    final config = _requireConfig(generator);
+    final issues = <CpclLayoutDiagnostic>[];
+    final fields = <({int index, Rect bounds, Rect? quiet})>[];
+    final canvas = Rect.fromLTWH(
+      0,
+      0,
+      config.printWidth.toDouble(),
+      config.labelLength.toDouble(),
+    );
+    final justify = _PreviewJustify(config);
+    for (var i = 0; i < generator.commands.length; i++) {
+      final cmd = generator.commands[i];
+      Rect? bounds;
+      Rect? quiet;
+      try {
+        switch (cmd) {
+          case CpclText():
+            final style = cmd.style;
+            final painter = TextPainter(
+              textDirection: TextDirection.ltr,
+              text: TextSpan(
+                text: sanitizeCpclText(cmd.text),
+                style: TextStyle(fontSize: _fontSizeFor(style), height: 1),
+              ),
+            )..layout();
+            final size = Size(
+              painter.width * style.xMultiplier,
+              painter.height * style.yMultiplier,
+            );
+            painter.dispose();
+            final rotated =
+                style.rotation == CpclRotation.angle90 ||
+                style.rotation == CpclRotation.angle270;
+            final w = rotated ? size.height : size.width;
+            final h = rotated ? size.width : size.height;
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), w),
+              cmd.y.toDouble(),
+              w,
+              h,
+            );
+            issues.add(
+              CpclLayoutDiagnostic(
+                'approximate_font',
+                'Resident font geometry is simulated.',
+                commandIndex: i,
+              ),
+            );
+          case CpclBitmap():
+            bounds = Rect.fromLTWH(
+              cmd.x.toDouble(),
+              cmd.y.toDouble(),
+              ((cmd.image.width + 7) ~/ 8 * 8).toDouble(),
+              cmd.image.height.toDouble(),
+            );
+          case CpclExpandedGraphics():
+            bounds = Rect.fromLTWH(
+              cmd.x.toDouble(),
+              cmd.y.toDouble(),
+              ((cmd.image.width + 7) ~/ 8 * 8).toDouble(),
+              cmd.image.height.toDouble(),
+            );
+          case CpclLine():
+            final t = cmd.thickness.toDouble();
+            bounds = Rect.fromLTRB(
+              math.min(cmd.x0, cmd.x1).toDouble(),
+              math.min(cmd.y0, cmd.y1).toDouble(),
+              math.max(cmd.x0, cmd.x1).toDouble() + (cmd.x0 == cmd.x1 ? t : 0),
+              math.max(cmd.y0, cmd.y1).toDouble() + (cmd.y0 == cmd.y1 ? t : 0),
+            );
+          case CpclBox():
+            // Inspect perimeter bands individually so the empty interior
+            // isn't incorrectly identified as an obstructed barcode margin.
+            final l = math.min(cmd.x0, cmd.x1).toDouble(),
+                r = math.max(cmd.x0, cmd.x1).toDouble();
+            final t = math.min(cmd.y0, cmd.y1).toDouble(),
+                b = math.max(cmd.y0, cmd.y1).toDouble();
+            final n = cmd.thickness.toDouble();
+            for (final band in [
+              Rect.fromLTRB(l, t, r, t + n),
+              Rect.fromLTRB(l, b - n, r, b),
+              Rect.fromLTRB(l, t, l + n, b),
+              Rect.fromLTRB(r - n, t, r, b),
+            ]) {
+              fields.add((
+                index: i,
+                bounds: band.shift(Offset(config.offset.toDouble(), 0)),
+                quiet: null,
+              ));
+            }
+            bounds = Rect.fromLTRB(l, t, r, b);
+          case CpclInverseLine():
+            bounds = Rect.fromLTWH(
+              cmd.x.toDouble(),
+              cmd.y.toDouble(),
+              cmd.width.toDouble(),
+              cmd.height.toDouble(),
+            );
+          case CpclBarcode():
+            final width = _barcodeRuns(
+              cmd.data,
+              cmd.options,
+            ).fold<double>(0, (total, run) => total + run.width);
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), width),
+              cmd.y.toDouble(),
+              width,
+              cmd.options.height.toDouble(),
+            );
+            quiet = Rect.fromLTRB(
+              bounds.left - 10 * cmd.options.width,
+              bounds.top,
+              bounds.right + 10 * cmd.options.width,
+              bounds.bottom,
+            );
+            if (width == 0 || cmd.options.height == 0) {
+              issues.add(
+                CpclLayoutDiagnostic(
+                  'invalid_symbol',
+                  'Zero-sized barcode.',
+                  commandIndex: i,
+                ),
+              );
+            }
+          case CpclVerticalBarcode():
+            final width = _barcodeRuns(
+              cmd.data,
+              cmd.options,
+            ).fold<double>(0, (total, run) => total + run.width);
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), cmd.options.height.toDouble()),
+              cmd.y.toDouble(),
+              cmd.options.height.toDouble(),
+              width,
+            );
+            quiet = Rect.fromLTRB(
+              bounds.left,
+              bounds.top - 10 * cmd.options.width,
+              bounds.right,
+              bounds.bottom + 10 * cmd.options.width,
+            );
+            if (width == 0 || cmd.options.height == 0) {
+              issues.add(
+                CpclLayoutDiagnostic(
+                  'invalid_symbol',
+                  'Zero-sized barcode.',
+                  commandIndex: i,
+                ),
+              );
+            }
+          case CpclQrCode():
+            final qr = QrImage(
+              QrCode.fromData(
+                data: sanitizeCpclText(cmd.data),
+                errorCorrectLevel: _qrCorrectionLevel(cmd.options.ecc),
+              ),
+            );
+            final width = (qr.moduleCount * cmd.options.unit).toDouble();
+            bounds = Rect.fromLTWH(
+              justify.align(cmd.x.toDouble(), width),
+              cmd.y.toDouble(),
+              width,
+              width,
+            );
+            quiet = bounds.inflate(4 * cmd.options.unit.toDouble());
+          case CpclRawCommand():
+            justify.applyCommand(cmd.command);
+          case CpclRenderedText() || CpclRawBytes():
+            issues.add(
+              CpclLayoutDiagnostic(
+                'unsupported_layout',
+                'Preflight requires decoded bitmap bounds.',
+                commandIndex: i,
+              ),
+            );
+        }
+      } catch (_) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'invalid_symbol',
+            'Field cannot be rendered.',
+            commandIndex: i,
+          ),
+        );
+      }
+      if (bounds == null) continue;
+      final shift = Offset(config.offset.toDouble(), 0);
+      bounds = bounds.shift(shift);
+      quiet = quiet?.shift(shift);
+      bool outside(Rect r) =>
+          r.left < canvas.left ||
+          r.top < canvas.top ||
+          r.right > canvas.right ||
+          r.bottom > canvas.bottom;
+      if (outside(bounds)) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'clipping',
+            'Field extends outside label canvas.',
+            commandIndex: i,
+          ),
+        );
+      }
+      if (quiet != null && outside(quiet)) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'quiet_zone',
+            'Symbol margin extends outside label.',
+            commandIndex: i,
+          ),
+        );
+      }
+      if (cmd is! CpclBox) fields.add((index: i, bounds: bounds, quiet: quiet));
+    }
+    for (final field in fields.where((f) => f.quiet != null)) {
+      if (fields.any(
+        (f) => f.index != field.index && f.bounds.overlaps(field.quiet!),
+      )) {
+        issues.add(
+          CpclLayoutDiagnostic(
+            'quiet_zone',
+            'Another field overlaps the symbol or its required margin.',
+            commandIndex: field.index,
+          ),
+        );
+      }
+    }
+    return List.unmodifiable(issues);
+  }
+
   /// Renders a generator to PNG bytes.
   static Future<Uint8List> renderPngFromGenerator(
     CpclGenerator generator, {
